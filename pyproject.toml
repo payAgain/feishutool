@@ -1,0 +1,25 @@
+[project]
+name = "lark-doc-dl"
+version = "0.1.0"
+description = "飞书文档下载器 - Export Feishu documents to local (MD/PDF/DOCX/TXT)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "PySide6>=6.7.0",
+  "requests>=2.31.0",
+  "PyYAML>=6.0.2",
+]
+
+[project.optional-dependencies]
+pack = [
+  "pyinstaller>=6.0.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[project.scripts]
+lark-doc-dl = "lark_doc_dl.gui_main:main"
