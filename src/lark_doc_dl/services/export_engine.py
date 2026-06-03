@@ -24,6 +24,7 @@ from lark_doc_dl.models.document import (
     ExportStatus,
     ExportTask,
 )
+from lark_doc_dl.services.image_downloader import download_images_for_markdown
 
 _LARK_CLI_CACHED: str | None = None
 
@@ -288,6 +289,20 @@ class ExportEngine:
         _debug(f"Export complete: {task.output_path}")
         if on_progress:
             on_progress(task)
+
+        # Post-process: download and localize images for markdown exports
+        if task.fmt == ExportFormat.MARKDOWN and task.output_path:
+            try:
+                image_count = download_images_for_markdown(
+                    task.output_path, task.doc.token,
+                )
+                if image_count > 0:
+                    task.message = f"导出完成（含 {image_count} 张图片）"
+                    if on_progress:
+                        on_progress(task)
+            except Exception as e:
+                _debug(f"Image download warning (non-fatal): {e}")
+                # Keep markdown as-is; image download is best-effort
 
     def _resolve_output_path(
         self, task: ExportTask, proc: subprocess.CompletedProcess,

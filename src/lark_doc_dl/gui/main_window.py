@@ -171,13 +171,25 @@ class MainWindow(QMainWindow):
         url_bar = QHBoxLayout()
         self._recursive_url_input = QLineEdit()
         self._recursive_url_input.setPlaceholderText(
-            "飞书文档 URL（如 https://xxx.feishu.cn/wiki/...）"
+            "飞书文档 URL（如 https://xxx.feishu.cn/wiki/...），递归导出子页面"
         )
         self._recursive_url_btn = QPushButton("递归导出 URL")
         self._recursive_url_btn.clicked.connect(self._on_recursive_export_url)
         url_bar.addWidget(self._recursive_url_input, stretch=1)
         url_bar.addWidget(self._recursive_url_btn)
         right_layout.addLayout(url_bar)
+
+        # ── 直接导出 URL 输入区（单篇，非递归） ──
+        direct_url_bar = QHBoxLayout()
+        self._direct_url_input = QLineEdit()
+        self._direct_url_input.setPlaceholderText(
+            "粘贴飞书 URL 直接导出单篇文档（不递归）"
+        )
+        self._direct_url_export_btn = QPushButton("直接导出 URL")
+        self._direct_url_export_btn.clicked.connect(self._on_direct_url_export)
+        direct_url_bar.addWidget(self._direct_url_input, stretch=1)
+        direct_url_bar.addWidget(self._direct_url_export_btn)
+        right_layout.addLayout(direct_url_bar)
 
         splitter.addWidget(left_container)
         splitter.addWidget(right_container)
@@ -408,6 +420,29 @@ class MainWindow(QMainWindow):
         self._status_bar.showMessage(
             f"开始递归导出 URL 子页面（最大深度 {max_depth}）", 5000,
         )
+
+    def _on_direct_url_export(self) -> None:
+        """Export a single Feishu document by URL (non-recursive)."""
+        if not self._logged_in:
+            reply = QMessageBox.question(
+                self, "未连接飞书",
+                "尚未完成飞书用户授权，无法导出。是否现在连接？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._on_login()
+            return
+
+        url = self._direct_url_input.text().strip()
+        if not url:
+            QMessageBox.information(self, "提示", "请先粘贴飞书文档 URL")
+            return
+
+        self._export_panel.add_single_url_export_task(
+            url, output_dir=self._output_dir,
+        )
+        self._direct_url_input.clear()
+        self._status_bar.showMessage("开始直接导出 URL 文档", 5000)
 
     def _on_choose_output_dir(self) -> None:
         """Open directory picker for export output."""

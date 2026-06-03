@@ -28,7 +28,9 @@ from lark_doc_dl.services.recursive_exporter import (
     RecursiveExportItem,
     RecursiveExporter,
     RecursiveExportResult,
+    _detect_doc_type_and_token,
 )
+from lark_doc_dl.services.search_service import SearchService
 
 
 class ExportWorker(QThread):
@@ -177,6 +179,93 @@ class RecursiveUrlExportWorker(QThread):
             report_path = Path(self._output_dir) / "recursive_export_report.md"
             report_path.write_text(result.to_markdown(), encoding="utf-8")
             self.completed.emit(str(report_path.resolve()))
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class SingleUrlExportWorker(QThread):
+    """Async worker for exporting a single Feishu document by URL (non-recursive).
+
+    Parses the URL, resolves wiki tokens, and exports one document.
+    Supports /docx/, /docs/, /doc/, /sheets/, /base/, /wiki/ URLs.
+    """
+
+    task_updated = Signal(str, str, int, str)  # task_id/token, status, progress, message
+    completed = Signal(str, str)  # output path, document title
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        url: str,
+        output_dir: str,
+        url_label: str = "",
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._url = url
+        self._output_dir = output_dir
+        self._url_label = url_label
+
+    def run(self) -> None:
+        try:
+            # 1. Parse URL
+            parsed = _detect_doc_type_and_token(self._url)
+            if not parsed:
+                self.failed.emit("无法解析飞书 URL，请检查格式")
+                return
+
+            raw_type, token, export_type = parsed
+
+            # 2. Resolve wiki URLs
+            obj_token = token
+            obj_type = export_type
+            title = self._url_label or token
+
+            if raw_type == "wiki":
+                try:
+                    search = SearchService()
+                    node_info = search.get_wiki_node_info(token)
+                    obj_token = node_info.get("obj_token", token)
+                    obj_type = node_info.get("obj_type", export_type)
+                    title = node_info.get("title", self._url_label or token)
+                except Exception as e:
+                    self.failed.emit(f"Wiki 节点解析失败: {e}")
+                    return
+
+            # 3. Create DocumentModel
+            doc = DocumentModel(
+                token=obj_token,
+                title=title,
+                doc_type=obj_type,
+                url=self._url,
+                source="url",
+            )
+
+            # 4. Export
+            self.task_updated.emit(
+                obj_token, "exporting", 10,
+                f"正在导出: {title}",
+            )
+
+            engine = ExportEngine(default_output_dir=self._output_dir)
+            task = engine.export_document(
+                doc,
+                fmt=ExportFormat.MARKDOWN,
+                output_dir=self._output_dir,
+            )
+
+            if task.status == ExportStatus.COMPLETED:
+                self.task_updated.emit(
+                    obj_token, "completed", 100,
+                    f"导出完成: {title}",
+                )
+                self.completed.emit(task.output_path, title)
+            elif task.status == ExportStatus.FAILED:
+                self.failed.emit(
+                    task.error or task.message or "导出失败，请检查日志"
+                )
+            else:
+                self.failed.emit(f"未知状态: {task.status.value}")
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -352,6 +441,67 @@ class ExportPanel(QWidget):
             f"导出目录: {Path(output_dir).resolve()}"
         )
         worker.start()
+
+    def add_single_url_export_task(
+        self, url: str, output_dir: str,
+    ) -> None:
+        """Export a single Feishu document by URL (non-recursive)."""
+        worker = SingleUrlExportWorker(
+            url=url,
+            output_dir=output_dir,
+            url_label=url[:60],
+        )
+        worker.task_updated.connect(self._on_recursive_item_updated)
+        worker.completed.connect(self._on_single_url_completed)
+        worker.failed.connect(self._on_single_url_failed)
+        self._workers.append(worker)
+
+        row = self._task_table.rowCount()
+        self._task_table.insertRow(row)
+        self._task_table.setItem(row, 0, QTableWidgetItem(url[:60]))
+        self._task_table.setItem(row, 1, QTableWidgetItem("direct-url"))
+
+        progress_bar = QProgressBar()
+        progress_bar.setMinimum(0)
+        progress_bar.setMaximum(100)
+        progress_bar.setValue(0)
+        self._task_table.setCellWidget(row, 2, progress_bar)
+        self._task_table.setItem(row, 3, QTableWidgetItem("解析 URL..."))
+
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setEnabled(False)
+        self._task_table.setCellWidget(row, 4, cancel_btn)
+        self._row_map[f"single-url::{url}"] = row
+
+        self._output_dir_label.setText(
+            f"导出目录: {Path(output_dir).resolve()}"
+        )
+        worker.start()
+
+    def _on_single_url_completed(self, output_path: str, title: str) -> None:
+        """Handle single URL export completion."""
+        print(
+            f"[export_panel] Single URL export completed: {output_path} ({title})",
+            file=sys.stderr, flush=True,
+        )
+
+    def _on_single_url_failed(self, message: str) -> None:
+        """Handle single URL export failure — distinct label from recursive."""
+        row = self._task_table.rowCount()
+        self._task_table.insertRow(row)
+        self._task_table.setItem(row, 0, QTableWidgetItem("直接导出失败"))
+        self._task_table.setItem(row, 1, QTableWidgetItem("direct-url"))
+        progress_bar = QProgressBar()
+        progress_bar.setMinimum(0)
+        progress_bar.setMaximum(100)
+        progress_bar.setValue(100)
+        self._task_table.setCellWidget(row, 2, progress_bar)
+        status_item = QTableWidgetItem(f"❌ {message}")
+        status_item.setForeground(Qt.GlobalColor.red)
+        self._task_table.setItem(row, 3, status_item)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setEnabled(False)
+        self._task_table.setCellWidget(row, 4, cancel_btn)
 
     def _find_row(self, task_id: str) -> int | None:
         """Map task_id to table row index."""
