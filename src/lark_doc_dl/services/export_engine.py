@@ -39,15 +39,13 @@ def _lark_cli() -> str:
 ProgressCallback = Callable[[ExportTask], None]
 
 
-def _sanitize_filename(name: str, max_len: int = 100) -> str:
-    """Clean a document title into a safe filename.
+def _sanitize_filename(name: str, max_len: int = 60) -> str:
+    """Clean a document title into a safe, short filename.
 
-    Removes characters invalid on Windows, trims whitespace,
-    and truncates to max_len.
+    Removes chars invalid on Windows (including full-width punctuation
+    that can balloon path length), trims whitespace, truncates.
     """
-    # Remove chars invalid in Windows filenames
-    sanitized = re.sub(r'[<>:"/\\|?*]', '', name)
-    # Replace whitespace runs with single space
+    sanitized = re.sub(r'[<>:"/\\|?*：？（）【】]', '', name)
     sanitized = re.sub(r'\s+', ' ', sanitized).strip()
     if not sanitized:
         sanitized = "untitled"
@@ -320,7 +318,9 @@ class ExportEngine:
             if saved_path:
                 p = Path(saved_path)
                 if p.exists():
-                    task.output_path = str(p.resolve())
+                    # Use the path as-is; Path.resolve() can hang on very
+                    # long Windows paths (>260 chars).
+                    task.output_path = str(p)
                     _debug(f"Output path (from JSON): {task.output_path}")
                     return
 
@@ -329,7 +329,7 @@ class ExportEngine:
             if file_name:
                 p = output_dir / file_name
                 if p.exists():
-                    task.output_path = str(p.resolve())
+                    task.output_path = str(p)
                     _debug(f"Output path (filename): {task.output_path}")
                     return
 
@@ -348,31 +348,48 @@ class ExportEngine:
     def _rename_to_title(
         self, task: ExportTask, output_dir: Path,
     ) -> None:
-        """Rename exported file from token-based name to document title."""
+        """Rename exported file from lark-cli's raw filename to sanitized title.
+
+        Only renames if the source filename contains characters that are
+        actually invalid on Windows (``<>:"/\\|?*``).  If the source
+        name is already clean-enough we keep it — avoiding a redundant
+        filesystem operation that can hang on borderline paths.
+        """
         if not task.output_path:
             return
 
         src = Path(task.output_path)
         if not src.exists():
-            _debug(f"Rename skipped: source file not found: {src}")
+            _debug(f"Rename skipped: source not found: {src.name}")
             return
 
-        ext = src.suffix  # includes the dot, e.g. ".md"
+        # Skip rename if source name is already free of truly invalid chars.
+        # Full-width punctuation (：？（）) and long titles are valid on
+        # Windows — only ASCII ＜＞：＂／＼｜？＊ need stripping.
+        if not re.search(r'[<>:"/\\|?*]', src.name):
+            _debug(f"Rename skipped: source name is clean: {src.name}")
+            return
+
+        ext = src.suffix
         safe_title = _sanitize_filename(task.doc.title)
         dest = (output_dir / safe_title).with_suffix(ext)
 
-        # Avoid overwriting existing file
+        # Avoid overwriting
         counter = 1
         while dest.exists():
             dest = (output_dir / f"{safe_title}_{counter}").with_suffix(ext)
             counter += 1
 
         if src == dest:
-            return  # already correct name
+            return
 
-        src.rename(dest)
-        task.output_path = str(dest.resolve())
-        _debug(f"Renamed to: {task.output_path}")
+        _debug(f"Rename: {src.name} → {dest.name}")
+        try:
+            src.rename(dest)
+            task.output_path = str(dest)
+            _debug(f"Renamed to: {task.output_path}")
+        except OSError as e:
+            _debug(f"Rename failed (non-fatal, kept original): {e}")
 
     # ── Error Handling ──────────────────────────────────────
 

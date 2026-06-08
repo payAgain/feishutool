@@ -9,6 +9,7 @@ Two entry points:
 
 from __future__ import annotations
 
+import os
 import re
 from collections import deque
 from dataclasses import dataclass, field
@@ -128,6 +129,20 @@ class RecursiveExportResult:
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _PLAIN_URL_RE = re.compile(r"(?<!\()https?://[^\s<>)\]]+")
 _SUPPORTED_HOST_RE = re.compile(r"(^|\.)(feishu\.cn|larksuite\.com)$", re.IGNORECASE)
+# Match <mention-doc token="XXX" type="wiki">title</mention-doc>
+_MENTION_DOC_RE = re.compile(
+    r'<mention-doc\s+token="([^"]+)"\s+type="([^"]+)"[^>]*>(.*?)</mention-doc>',
+    re.IGNORECASE,
+)
+
+
+def _sanitize_dirname(title: str, max_len: int = 40) -> str:
+    """Convert a section title into a short filesystem-safe directory name."""
+    sanitized = re.sub(r'[<>:"/\\|?*：？（）【】]', '', title)
+    sanitized = re.sub(r'\s+', ' ', sanitized).strip()
+    if len(sanitized) > max_len:
+        sanitized = sanitized[:max_len].rstrip()
+    return sanitized or "section"
 
 
 def _strip_url(url: str) -> str:
@@ -224,6 +239,33 @@ def extract_feishu_links(markdown: str) -> list[FeishuLink]:
     return links
 
 
+def extract_mention_links(markdown: str) -> list[FeishuLink]:
+    """Extract ``<mention-doc>`` references from exported Markdown.
+
+    These are wiki-style mentions that reference child/referenced docs.
+    Tokens are wiki node tokens and need to be resolved via
+    ``get_wiki_node_info`` before export.
+    """
+    links: list[FeishuLink] = []
+    seen: set[str] = set()
+    for match in _MENTION_DOC_RE.finditer(markdown):
+        token = match.group(1)
+        ref_type = match.group(2)  # "wiki" or "docx"
+        title = match.group(3).strip()
+        if token in seen:
+            continue
+        seen.add(token)
+        # Resolve doc_type: wiki mentions are docx pages
+        doc_type = "docx" if ref_type == "wiki" else ref_type
+        links.append(FeishuLink(
+            title=title or token,
+            url="",  # no URL available for mention-doc
+            token=token,
+            doc_type=doc_type,
+        ))
+    return links
+
+
 # ── RecursiveExporter ────────────────────────────────────────────────
 
 
@@ -244,6 +286,9 @@ class RecursiveExporter:
     def __init__(self, engine: ExportEngine | None = None) -> None:
         self._engine = engine or ExportEngine()
         self._search = SearchService()
+        # Cache: node/obj token → {obj_token, obj_type, title} to
+        # avoid repeated get_wiki_node_info calls for the same token.
+        self._wiki_info_cache: dict[str, dict] = {}
 
     # ── Link-based entry (legacy) ────────────────────────────────────
 
@@ -270,14 +315,14 @@ class RecursiveExporter:
 
         output_path.mkdir(parents=True, exist_ok=True)
         initial_links = extract_feishu_links(entry_path.read_text(encoding="utf-8", errors="replace"))
-        # Queue item: (link, depth, node_token, space_id) — uniform with export_from_url
-        queue: deque[tuple[FeishuLink, int, str, str]] = deque(
-            (link, 1, "", "") for link in initial_links
+        # Queue item: (link, depth, node_token, space_id, parent_dir)
+        queue: deque[tuple[FeishuLink, int, str, str, Path]] = deque(
+            (link, 1, "", "", Path(".")) for link in initial_links
         )
         visited_tokens: set[str] = set()
 
         while queue:
-            link, depth, _node_token, _space_id = queue.popleft()
+            link, depth, _node_token, _space_id, parent_dir = queue.popleft()
             item = RecursiveExportItem(link=link, depth=depth)
 
             self._emit_progress(on_progress, result, item)
@@ -292,7 +337,7 @@ class RecursiveExporter:
             visited_tokens.add(link.token)
 
             try:
-                task = self._export_one(link, output_path, fmt)
+                task = self._export_one(link, output_path, fmt, parent_dir)
                 self._record_result(task, item, result, on_progress)
 
                 # Link-based recursion: parse exported Markdown for embedded links
@@ -303,7 +348,7 @@ class RecursiveExporter:
                         for child_link in extract_feishu_links(child_text):
                             # Don't filter by visited_tokens here — the main
                             # loop handles dedup and records "skipped" items.
-                            queue.append((child_link, depth + 1, "", ""))
+                            queue.append((child_link, depth + 1, "", "", parent_dir))
             except Exception as e:
                 item.status = "failed"
                 item.message = str(e)
@@ -377,16 +422,16 @@ class RecursiveExporter:
             doc_type=obj_type,
         )
 
-        # Queue item: (link, depth, node_token, space_id)
+        # Queue item: (link, depth, node_token, space_id, parent_dir)
         entry_node_token = node_info.get("node_token", "")
         entry_space_id = node_info.get("space_id", "")
-        queue: deque[tuple[FeishuLink, int, str, str]] = deque()
-        queue.append((entry_link, 1, entry_node_token, entry_space_id))
+        queue: deque[tuple[FeishuLink, int, str, str, Path]] = deque()
+        queue.append((entry_link, 1, entry_node_token, entry_space_id, Path(".")))
 
         visited_tokens: set[str] = set()
 
         while queue:
-            link, depth, node_token, space_id = queue.popleft()
+            link, depth, node_token, space_id, parent_dir = queue.popleft()
             item = RecursiveExportItem(link=link, depth=depth)
 
             self._emit_progress(on_progress, result, item)
@@ -401,16 +446,8 @@ class RecursiveExporter:
             visited_tokens.add(link.token)
 
             try:
-                task = self._export_one(link, output_path, fmt)
+                task = self._export_one(link, output_path, fmt, parent_dir)
                 self._record_result(task, item, result, on_progress)
-
-                # Link-based fallback (same as export_from_markdown)
-                if fmt == ExportFormat.MARKDOWN and depth < max_depth and task.output_path:
-                    child_path = Path(task.output_path)
-                    if child_path.exists() and child_path.suffix.lower() == ".md":
-                        child_text = child_path.read_text(encoding="utf-8", errors="replace")
-                        for child_link in extract_feishu_links(child_text):
-                            queue.append((child_link, depth + 1, "", ""))
             except Exception as e:
                 item.status = "failed"
                 item.message = str(e)
@@ -421,20 +458,112 @@ class RecursiveExporter:
             if depth < max_depth and node_token and space_id:
                 self._discover_wiki_children(
                     space_id, node_token, depth + 1,
-                    queue, visited_tokens,
+                    queue, visited_tokens, link.title, parent_dir,
                 )
+
+            # ── 5. Post-process: replace <mention-doc> with relative links ──
+            self._post_process_links(output_path, result)
 
         return result
 
     # ── Internal helpers ───────────────────────────────────────────────
+
+    def _resolve_mention_link(self, link: FeishuLink) -> FeishuLink | None:
+        """Resolve a ``<mention-doc>`` wiki token to an exportable obj_token.
+
+        Uses an internal cache to avoid repeated API calls for the same token.
+        Returns a new ``FeishuLink`` with resolved token, or None on failure.
+        """
+        # Check cache first
+        if link.token in self._wiki_info_cache:
+            info = self._wiki_info_cache[link.token]
+            obj_token = info.get("obj_token", "")
+            if not obj_token:
+                return None
+            return FeishuLink(
+                title=info.get("title", link.title),
+                url=link.url,
+                token=obj_token,
+                doc_type=info.get("obj_type", link.doc_type),
+            )
+
+        try:
+            info = self._search.get_wiki_node_info(link.token, obj_type=link.doc_type)
+            self._wiki_info_cache[link.token] = info  # cache even empty results
+            obj_token = info.get("obj_token", "")
+            obj_type = info.get("obj_type", link.doc_type)
+            title = info.get("title", link.title)
+            if not obj_token:
+                return None
+            return FeishuLink(
+                title=title,
+                url=link.url,
+                token=obj_token,
+                doc_type=obj_type,
+            )
+        except Exception:
+            # Cache failures too, to avoid retrying
+            self._wiki_info_cache[link.token] = {}
+            return None
+
+    def _post_process_links(
+        self,
+        output_path: Path,
+        result: RecursiveExportResult,
+    ) -> None:
+        """Replace ``<mention-doc>`` tags in exported markdown with relative links.
+
+        Builds a token → relative path map from exported items, then
+        walks all exported .md files and rewrites mention tags into
+        standard Markdown ``[title](./relative/path.md)`` links.
+        """
+        # Build token → relative path map
+        token_path_map: dict[str, str] = {}
+        for item in result.items:
+            if item.task and item.task.output_path:
+                rel = Path(item.task.output_path).relative_to(output_path)
+                token_path_map[item.link.token] = rel.as_posix()
+
+        if not token_path_map:
+            return
+
+        # Walk all exported .md files
+        for md_file in output_path.rglob("*.md"):
+            content = md_file.read_text(encoding="utf-8")
+
+            def _replacer(m: re.Match) -> str:
+                token = m.group(1)
+                title = m.group(3).strip()
+                rel_path = token_path_map.get(token)
+                if rel_path:
+                    # Compute relative path from current file to target
+                    try:
+                        from_md_dir = md_file.parent
+                        target = output_path / rel_path
+                        link_path = Path(os.path.relpath(target, from_md_dir)).as_posix()
+                    except ValueError:
+                        link_path = rel_path
+                    display = title or token
+                    return f"[{display}]({link_path})"
+                # Token not in map → keep original tag as-is
+                return m.group(0)
+
+            new_content = _MENTION_DOC_RE.sub(_replacer, content)
+            if new_content != content:
+                md_file.write_text(new_content, encoding="utf-8")
 
     def _export_one(
         self,
         link: FeishuLink,
         output_path: Path,
         fmt: ExportFormat,
+        sub_dir: Path | None = None,
     ) -> ExportTask:
-        """Export a single document and return the task."""
+        """Export a single document into *output_path* / *sub_dir*."""
+        target_dir = output_path
+        if sub_dir and sub_dir != Path("."):
+            target_dir = output_path / sub_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
         doc = DocumentModel(
             token=link.token,
             title=link.title,
@@ -445,7 +574,7 @@ class RecursiveExporter:
         return self._engine.export_document(
             doc,
             fmt=fmt,
-            output_dir=output_path,
+            output_dir=str(target_dir),
             on_progress=None,
         )
 
@@ -475,12 +604,23 @@ class RecursiveExporter:
         next_depth: int,
         queue: deque,
         visited_tokens: set[str],
+        parent_title: str = "",
+        parent_dir: Path | None = None,
     ) -> None:
-        """Discover child pages via wiki API and enqueue them."""
+        """Discover child pages via wiki API and enqueue them.
+
+        Child pages are placed in a subdirectory named after *parent_title*
+        under *parent_dir*.
+        """
         try:
             children = self._search.list_wiki_children(space_id, parent_node_token)
         except Exception:
             return  # non-fatal; API may not be available
+
+        # Determine subdirectory for children
+        sub_dir = parent_dir or Path(".")
+        if parent_title:
+            sub_dir = sub_dir / _sanitize_dirname(parent_title)
 
         for child in children:
             if child.token in visited_tokens:
@@ -507,7 +647,7 @@ class RecursiveExporter:
             except Exception:
                 pass
 
-            queue.append((child_link, next_depth, child_node_token, child_space_id))
+            queue.append((child_link, next_depth, child_node_token, child_space_id, sub_dir))
 
     @staticmethod
     def _emit_progress(on_progress, result: RecursiveExportResult, item: RecursiveExportItem) -> None:

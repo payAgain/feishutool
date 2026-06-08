@@ -40,8 +40,8 @@ def _debug(msg: str) -> None:
     print(f"[image_downloader] {msg}", file=sys.stderr, flush=True)
 
 
-# Regex to strip chars invalid in Windows filenames
-_INVALID_PATH_RE = re.compile(r'[<>:"/\\|?*\n\r]+')
+# Regex to strip chars invalid in Windows filenames (ASCII + full-width)
+_INVALID_PATH_RE = re.compile(r'[<>:"/\\|?*\n\r：？（）【】]+')
 
 
 def _slugify(title: str, max_len: int = 30) -> str:
